@@ -13,10 +13,17 @@ import { formAttentionKey, isAttentionKey, permissionAttentionKey } from "./code
 import {
   DEFAULT_MAX_CHARS,
   DEFAULT_PROBE_TIMEOUT_MS,
+  evaluateWaveState,
   isTerminal,
   loadOperation,
+  noteWaveParentActivity,
+  observeWaveParent,
   probeTranscript,
   reconcileOperation,
+  reconcileWaveDescendants,
+  recordWaveParentIdle,
+  recordWaveParentOutcome,
+  recordWaveParentStarted,
   saveOperation,
   toCompletion,
   withLock,
@@ -24,13 +31,21 @@ import {
   type Ctx,
   type OperationRecord,
   type OperationState,
+  type Probe,
 } from "./tools"
+import {
+  computeLatestDescendantSettledAt,
+  waveDescendantRecord,
+  type WaveDescendantRecord,
+  type WaveState,
+} from "./wave"
 
 const LOG = "[gangway]"
 const SCAN_PAGE = 100
 const TEXT_CAP = DEFAULT_MAX_CHARS
 
 export type ExecutionEventType =
+  | "session.created"
   | "session.inbox.enqueued"
   | "session.inbox.delivered"
   | "session.execution.started"
@@ -48,6 +63,7 @@ export type ExecutionEventType =
   | "form.cancelled"
 
 const HANDLED = new Set<string>([
+  "session.created",
   "session.inbox.enqueued",
   "session.inbox.delivered",
   "session.execution.started",
@@ -392,7 +408,7 @@ function normalizeAttention(
   }
 }
 
-function addRequest(op: OperationRecord, request: PermissionRequestInfo): boolean {
+function addRequest(op: { attention?: NeedsInput | null }, request: PermissionRequestInfo): boolean {
   const current = op.attention ?? { kind: "question" as const, requests: [], forms: [] }
   const requests = [...current.requests]
   const index = requests.findIndex((entry) => sameRequest(entry, request))
@@ -407,7 +423,7 @@ function addRequest(op: OperationRecord, request: PermissionRequestInfo): boolea
   return true
 }
 
-function addForm(op: OperationRecord, form: FormInfo): boolean {
+function addForm(op: { attention?: NeedsInput | null }, form: FormInfo): boolean {
   const current = op.attention ?? { kind: "question" as const, requests: [], forms: [] }
   const forms = [...current.forms]
   const index = forms.findIndex((entry) => sameForm(entry, form))
@@ -422,7 +438,7 @@ function addForm(op: OperationRecord, form: FormInfo): boolean {
   return true
 }
 
-function removeRequest(op: OperationRecord, id: string | null): boolean {
+function removeRequest(op: { attention?: NeedsInput | null }, id: string | null): boolean {
   if (!op.attention) return false
   const requests = op.attention.requests.filter((request) =>
     id ? request.id !== id : false,
@@ -432,7 +448,7 @@ function removeRequest(op: OperationRecord, id: string | null): boolean {
   return true
 }
 
-function removeForm(op: OperationRecord, id: string | null): boolean {
+function removeForm(op: { attention?: NeedsInput | null }, id: string | null): boolean {
   if (!op.attention) return false
   const forms = op.attention.forms.filter((form) => (id ? form.id !== id : false))
   if (forms.length === op.attention.forms.length) return false
@@ -501,6 +517,403 @@ function newer(a: OperationRecord, b: OperationRecord): boolean {
   return a.requestID > b.requestID
 }
 
+function isWaveChildOwner(op: OperationRecord, parentID: string | null | undefined): boolean {
+  if (!op.wave?.enabled || !parentID) return false
+  return op.sessionID === parentID || Boolean(op.wave.descendants[parentID])
+}
+
+function ensureWaveChild(
+  op: OperationRecord,
+  event: NormalizedEvent,
+  sessionID: string,
+  parentHint: string | null,
+  now: number,
+): WaveDescendantRecord | null {
+  const wave = op.wave
+  if (!wave?.enabled) return null
+  const existing = wave.descendants[sessionID]
+  if (existing) {
+    if (!existing.parentID && parentHint) existing.parentID = parentHint
+    return existing
+  }
+  const eventParent = stringOf(event.data.parentID) ?? parentHint
+  if (!eventParent) return null
+  if (eventParent !== op.sessionID && !wave.descendants[eventParent]) return null
+  const depth = eventParent === op.sessionID ? 1 : (wave.descendants[eventParent]?.depth ?? 0) + 1
+  const child = waveDescendantRecord({
+    sessionID,
+    parentID: eventParent,
+    depth,
+    now,
+    state: "pending",
+    lastEventId: event.id,
+    lastEventCreated: event.created,
+  })
+  wave.descendants[sessionID] = child
+  return child
+}
+
+function attentionItemMatchesChildParent(op: OperationRecord, child: WaveDescendantRecord): boolean {
+  const attention = child.attention
+  if (!attention || !op.attention) return false
+  const requests = op.attention.requests.filter((request) =>
+    !attention.requests.some((childRequest) => sameRequest(request, childRequest)),
+  )
+  const forms = op.attention.forms.filter((form) =>
+    !attention.forms.some((childForm) => sameForm(form, childForm)),
+  )
+  if (requests.length === op.attention.requests.length && forms.length === op.attention.forms.length) {
+    return false
+  }
+  op.attention = normalizeAttention(requests, forms)
+  return true
+}
+
+function clearChildAttention(op: OperationRecord, child: WaveDescendantRecord): boolean {
+  let changed = attentionItemMatchesChildParent(op, child)
+  if (child.attention) {
+    child.attention = null
+    changed = true
+  }
+  return changed
+}
+
+function childOutcomeOf(event: NormalizedEvent): "succeeded" | "failed" | "interrupted" | null {
+  if (event.type === "session.execution.succeeded") return "succeeded"
+  if (event.type === "session.execution.failed") return "failed"
+  if (event.type === "session.execution.interrupted") return "interrupted"
+  return null
+}
+
+async function applyWaveDescendantEvent(
+  ctx: Ctx,
+  op: OperationRecord,
+  event: NormalizedEvent,
+  sessionID: string,
+  parentHint: string | null,
+): Promise<{ changed: boolean; attentionKey?: string }> {
+  const wave = op.wave!
+  const now = event.created ?? Date.now()
+  if (event.created != null && op.submittedAt != null && event.created < op.submittedAt) {
+    return { changed: false }
+  }
+  const existing = wave.descendants[sessionID]
+  const child = ensureWaveChild(op, event, sessionID, parentHint, now)
+  if (!child) return { changed: false }
+  if (event.type === "session.created") {
+    if (!existing) {
+      child.lastEventId = event.id
+      child.lastEventCreated = event.created
+      child.updatedAt = now
+      return { changed: true }
+    }
+    if (event.data.agent && typeof event.data.agent === "string") {
+      // Parent identity is recorded; no extra field needed in durable shape.
+    }
+    if (!existing.parentID && typeof event.data.parentID === "string") {
+      existing.parentID = event.data.parentID
+      existing.updatedAt = now
+      return { changed: true }
+    }
+    return { changed: false }
+  }
+
+  // A late/out-of-order event older than a settled descendant cannot reopen it.
+  if (
+    event.type !== "permission.replied" &&
+    event.type !== "form.replied" &&
+    event.type !== "form.cancelled" &&
+    event.created != null &&
+    child.settled &&
+    child.settledAt != null &&
+    event.created < child.settledAt
+  ) {
+    return { changed: false }
+  }
+
+  if (event.type === "permission.asked") {
+    const request = permissionInfo(event.data, attentionEventIdentity(event))
+    if (child.settled && (child.settledAt == null || now >= child.settledAt)) {
+      child.settled = false
+      child.settledAt = null
+      child.state = "running"
+      child.outcome = null
+    }
+    const childChanged = addRequest(child, request)
+    const parentChanged = addRequest(op, request)
+    if (!childChanged && !parentChanged) return { changed: false }
+    child.lastEventId = event.id
+    child.lastEventCreated = event.created
+    child.updatedAt = now
+    const recorded = child.attention?.requests.find((item) => sameRequest(item, request)) ?? request
+    return { changed: true, attentionKey: permissionAttentionKey(recorded) }
+  }
+  if (event.type === "permission.replied") {
+    const id = stringOf(event.data.requestID) ?? stringOf(event.data.id)
+    const childChanged = removeRequest(child, id)
+    const parentChanged = removeRequest(op, id)
+    if (!childChanged && !parentChanged) return { changed: false }
+    child.lastEventId = event.id
+    child.lastEventCreated = event.created
+    child.updatedAt = now
+    return { changed: true }
+  }
+  if (event.type === "form.created") {
+    const form = objectOf(event.data.form)
+    if (!form) return { changed: false }
+    const info = formInfo(form, attentionEventIdentity(event))
+    if (child.settled && (child.settledAt == null || now >= child.settledAt)) {
+      child.settled = false
+      child.settledAt = null
+      child.state = "running"
+      child.outcome = null
+    }
+    const childChanged = addForm(child, info)
+    const parentChanged = addForm(op, info)
+    if (!childChanged && !parentChanged) return { changed: false }
+    child.lastEventId = event.id
+    child.lastEventCreated = event.created
+    child.updatedAt = now
+    const recorded = child.attention?.forms.find((item) => sameForm(item, info)) ?? info
+    return { changed: true, attentionKey: formAttentionKey(recorded) }
+  }
+  if (event.type === "form.replied" || event.type === "form.cancelled") {
+    const id = stringOf(event.data.id)
+    const childChanged = removeForm(child, id)
+    const parentChanged = removeForm(op, id)
+    if (!childChanged && !parentChanged) return { changed: false }
+    child.lastEventId = event.id
+    child.lastEventCreated = event.created
+    child.updatedAt = now
+    return { changed: true }
+  }
+
+  const eventTime = event.created ?? now
+  if (child.lastEventCreated != null && event.created != null && event.created < child.lastEventCreated) {
+    // Ignore older activity after a newer child observation unless it is the
+    // first terminal fact we have for this descendant.
+    if (child.settled || child.lastEventCreated > eventTime) return { changed: false }
+  }
+
+  if (event.type === "session.execution.started") {
+    child.state = "running"
+    child.settled = false
+    child.settledAt = null
+    child.outcome = null
+    child.error = null
+    child.startedAt = eventTime
+    child.lastActivityAt = eventTime
+    child.lastEventId = event.id
+    child.lastEventCreated = event.created
+    child.updatedAt = now
+    child.attention = child.attention ?? null
+    return { changed: true }
+  }
+
+  const outcome = childOutcomeOf(event)
+  if (outcome || event.type === "session.idle") {
+    if (event.type === "session.idle" && child.settled) {
+      const changed = child.idleAt == null || eventTime > child.idleAt
+      if (changed) {
+        child.idleAt = Math.max(child.idleAt ?? -Infinity, eventTime)
+        child.lastEventId = event.id
+        child.lastEventCreated = event.created
+        child.updatedAt = now
+      }
+      return { changed }
+    }
+    const declared: "succeeded" | "failed" | "interrupted" = outcome ?? (
+      stringOf(event.data.outcome) === "failed"
+        ? "failed"
+        : stringOf(event.data.outcome) === "interrupted"
+          ? "interrupted"
+          : "succeeded"
+    )
+    const alreadySettled = child.settled
+    child.settled = true
+    child.state = declared
+    child.outcome = declared
+    child.settledAt = alreadySettled ? child.settledAt ?? eventTime : Math.max(child.settledAt ?? -Infinity, eventTime)
+    child.idleAt = event.type === "session.idle" ? Math.max(child.idleAt ?? -Infinity, eventTime) : child.idleAt
+    child.error = declared === "failed"
+      ? errorText(event.data.error) ?? child.error ?? "descendant execution failed"
+      : declared === "interrupted"
+        ? `interrupted: ${stringOf(event.data.reason) ?? "unknown"}`
+        : null
+    child.lastActivityAt = eventTime
+    child.lastEventId = event.id
+    child.lastEventCreated = event.created
+    child.updatedAt = now
+    child.attention = null
+    attentionItemMatchesChildParent(op, child)
+    computeLatestDescendantSettledAt(wave)
+    return { changed: true }
+  }
+
+  if (event.type === "session.text.ended" || event.type === "session.step.ended" || event.type === "session.step.failed") {
+    if (child.settled) return { changed: false }
+    const changed = child.state !== "running" || child.lastEventId !== event.id
+    child.state = "running"
+    child.startedAt ??= eventTime
+    child.lastActivityAt = eventTime
+    child.lastEventId = event.id
+    child.lastEventCreated = event.created
+    child.updatedAt = now
+    return { changed }
+  }
+  return { changed: false }
+}
+
+async function applyWaveParentEvent(
+  ctx: Ctx,
+  op: OperationRecord,
+  event: NormalizedEvent,
+  created: number,
+): Promise<EventChange> {
+  const wave = op.wave!
+  const changed = (attentionKey?: string): EventChange =>
+    attentionKey ? { changed: true, attentionKey } : { changed: true }
+  if (wave.parentSettledAt != null && event.created != null && event.created < wave.parentSettledAt) {
+    if (
+      event.type === "session.idle" ||
+      event.type === "session.execution.started" ||
+      event.type === "session.execution.succeeded" ||
+      event.type === "session.execution.failed" ||
+      event.type === "session.execution.interrupted" ||
+      event.type === "session.text.ended" ||
+      event.type === "session.step.ended" ||
+      event.type === "session.step.failed"
+    ) {
+      return { changed: false }
+    }
+  }
+  const outcome = terminalOutcome(event.type)
+  if (outcome) {
+    const error = outcome === "succeeded"
+      ? null
+      : outcome === "interrupted"
+        ? `interrupted: ${stringOf(event.data.reason) ?? "unknown"}`
+        : errorText(event.data.error) ?? "execution failed"
+    recordWaveParentOutcome(op, outcome, created, event.id, error)
+    await reconcileWaveDescendants(ctx, op, DEFAULT_PROBE_TIMEOUT_MS, created)
+    let probe: Probe | null = null
+    if (op.sessionID != null && op.boundary != null) {
+      try {
+        probe = await probeTranscript(ctx, op.sessionID, op.boundary)
+      } catch {
+        probe = null
+      }
+    }
+    observeWaveParent(op, probe, null, created)
+    return changed()
+  }
+  switch (event.type) {
+    case "session.execution.started": {
+      recordWaveParentStarted(op, created, event.id)
+      op.executionStartedAt = created
+      op.admittedAt ??= created
+      if (op.delivery === "unknown") op.delivery = "recorded"
+      if (op.state === "unknown") {
+        op.state = "submitted"
+        op.error = null
+      }
+      return changed()
+    }
+    case "session.idle": {
+      recordWaveParentIdle(op, created, event.id, stringOf(event.data.outcome))
+      await reconcileWaveDescendants(ctx, op, DEFAULT_PROBE_TIMEOUT_MS, created)
+      let probe: Probe | null = null
+      if (op.sessionID != null && op.boundary != null) {
+        try {
+          probe = await probeTranscript(ctx, op.sessionID, op.boundary)
+        } catch {
+          probe = null
+        }
+      }
+      observeWaveParent(op, probe, null, created)
+      return changed()
+    }
+    case "session.inbox.enqueued": {
+      const item = objectOf(event.data.item)
+      if (item && item.type !== "user") return { changed: false }
+      const inboxID = stringOf(event.data.inboxID)
+      if (op.submittedMessageID && inboxID && inboxID !== op.submittedMessageID) return { changed: false }
+      noteWaveParentActivity(op, created)
+      op.admittedAt = created
+      if (op.delivery === "unknown") op.delivery = "recorded"
+      if (op.state === "unknown") {
+        op.state = "submitted"
+        op.error = null
+      }
+      return changed()
+    }
+    case "session.inbox.delivered": {
+      const inboxID = stringOf(event.data.inboxID)
+      if (op.submittedMessageID && inboxID && inboxID !== op.submittedMessageID) return { changed: false }
+      noteWaveParentActivity(op, created)
+      op.admittedAt = created
+      if (op.delivery === "unknown") op.delivery = "recorded"
+      if (op.state === "unknown") {
+        op.state = "submitted"
+        op.error = null
+      }
+      return changed()
+    }
+    case "session.text.ended": {
+      const text = typeof event.data.text === "string" ? event.data.text : null
+      if (text == null) return { changed: false }
+      const messageID = stringOf(event.data.assistantMessageID)
+      const key = `${messageID ?? "message"}:${finiteOf(event.data.ordinal) ?? "?"}`
+      if (op.streamKey === key) return { changed: false }
+      noteWaveParentActivity(op, created)
+      op.streamKey = key
+      op.streamMessageID = messageID ?? op.streamMessageID ?? null
+      const next = op.streamText ? `${op.streamText}\n${text}` : text
+      op.streamText = boundText(next)
+      return changed()
+    }
+    case "session.step.ended": {
+      noteWaveParentActivity(op, created)
+      op.streamFinish = event.data.finish ?? op.streamFinish ?? null
+      op.streamCost = event.data.cost ?? op.streamCost ?? null
+      op.streamTokens = event.data.tokens ?? op.streamTokens ?? null
+      return changed()
+    }
+    case "session.step.failed": {
+      noteWaveParentActivity(op, created)
+      op.streamFinish = event.data.finish ?? "error"
+      op.streamCost = event.data.cost ?? op.streamCost ?? null
+      op.streamTokens = event.data.tokens ?? op.streamTokens ?? null
+      const detail = errorText(event.data.error)
+      if (detail) op.error = detail
+      return changed()
+    }
+    case "permission.asked": {
+      const request = permissionInfo(event.data, attentionEventIdentity(event))
+      if (!addRequest(op, request)) return { changed: false }
+      const recorded = op.attention?.requests.find((item) => sameRequest(item, request)) ?? request
+      return changed(permissionAttentionKey(recorded))
+    }
+    case "permission.replied": {
+      return { changed: removeRequest(op, stringOf(event.data.requestID) ?? stringOf(event.data.id)) }
+    }
+    case "form.created": {
+      const form = objectOf(event.data.form)
+      if (!form) return { changed: false }
+      const info = formInfo(form, attentionEventIdentity(event))
+      if (!addForm(op, info)) return { changed: false }
+      const recorded = op.attention?.forms.find((item) => sameForm(item, info)) ?? info
+      return changed(formAttentionKey(recorded))
+    }
+    case "form.replied":
+    case "form.cancelled": {
+      return { changed: removeForm(op, stringOf(event.data.id)) }
+    }
+    default:
+      return { changed: false }
+  }
+}
+
 async function findOperation(
   ctx: Ctx,
   event: NormalizedEvent,
@@ -519,6 +932,71 @@ async function findOperation(
   return candidates.reduce((latest, candidate) => (newer(candidate, latest) ? candidate : latest))
 }
 
+function localSessionInfo(raw: unknown): Record<string, any> | null {
+  if (!raw || typeof raw !== "object") return null
+  const object = raw as Record<string, any>
+  return object.info && typeof object.info === "object" ? object.info as Record<string, any> : object
+}
+
+async function discoverSessionParent(ctx: Ctx, sessionID: string): Promise<string | null> {
+  try {
+    const raw = await ctx.session.get({ sessionID })
+    const info = localSessionInfo(raw)
+    return stringOf(info?.parentID)
+  } catch {
+    return null
+  }
+}
+
+async function findWaveChildCandidate(
+  ctx: Ctx,
+  event: NormalizedEvent,
+  sessionID: string,
+): Promise<{ candidate: OperationRecord; parentHint: string | null } | null> {
+  const eventParent = stringOf(event.data.parentID)
+  if (event.type === "session.created" && eventParent) {
+    try {
+      const operations = await listOutstanding(ctx)
+      const owner = operations.find((op) =>
+        op.wave?.enabled && isWaveChildOwner(op, eventParent) && op.sessionID !== sessionID,
+      )
+      if (owner) return { candidate: owner, parentHint: eventParent }
+    } catch {
+      // fall through to discovery
+    }
+  }
+  try {
+    const operations = await listOutstanding(ctx)
+    const known = operations.find((op) =>
+      op.wave?.enabled && Boolean(op.wave.descendants[sessionID]),
+    )
+    if (known) return { candidate: known, parentHint: known.wave!.descendants[sessionID]!.parentID }
+  } catch {
+    // fall through to parent lookup
+  }
+  const parentHint = eventParent ?? await discoverSessionParent(ctx, sessionID)
+  if (!parentHint) return null
+  try {
+    const operations = await listOutstanding(ctx)
+    const owner = operations.find((op) =>
+      op.wave?.enabled && isWaveChildOwner(op, parentHint) && op.sessionID !== sessionID,
+    )
+    if (owner) return { candidate: owner, parentHint }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function noteProcessedWaveEvent(wave: WaveState | null | undefined, eventId: string | null): void {
+  if (!wave?.enabled || !eventId) return
+  if (wave.processedEventIds.includes(eventId)) return
+  wave.processedEventIds.push(eventId)
+  if (wave.processedEventIds.length > 256) {
+    wave.processedEventIds.splice(0, wave.processedEventIds.length - 256)
+  }
+}
+
 async function applyEvent(
   ctx: Ctx,
   op: OperationRecord,
@@ -531,6 +1009,7 @@ async function applyEvent(
   // idle state that predates submission belongs to an earlier turn.
   if (op.submittedAt == null) return { changed: false }
   const created = event.created ?? Date.now()
+  if (op.wave?.enabled) return applyWaveParentEvent(ctx, op, event, created)
   const outcome = terminalOutcome(event.type)
 
   if (outcome) {
@@ -671,18 +1150,39 @@ export async function recordExecutionEvent(
   const sessionID = sessionIDOf(event)
   if (!sessionID) return ignored("no-session")
 
-  let candidate: OperationRecord | null
+  let candidate: OperationRecord | null = null
+  let parentHint: string | null = null
+  let direct = true
   try {
     candidate = await findOperation(ctx, event, sessionID)
   } catch (error) {
     return ignored(`operation-scan-failed: ${errorText(error) ?? "unknown"}`)
   }
+  if (!candidate) {
+    try {
+      const found = await findWaveChildCandidate(ctx, event, sessionID)
+      if (found) {
+        candidate = found.candidate
+        parentHint = found.parentHint
+        direct = false
+      }
+    } catch (error) {
+      return ignored(`operation-scan-failed: ${errorText(error) ?? "unknown"}`)
+    }
+  }
   if (!candidate) return { handled: false, reason: "no-operation", sessionID }
 
   return withLock(candidate.requestID, async () => {
     const op = await loadOperation(ctx, candidate!.requestID)
-    if (!op || op.sessionID !== sessionID) {
-      return { handled: false, reason: "operation-moved", sessionID }
+    if (!op) return { handled: false, reason: "operation-moved", sessionID }
+    const isParentSession = op.sessionID === sessionID
+    if (!isParentSession) {
+      const eventParent = stringOf(event.data.parentID) ?? parentHint
+      const knownChild = Boolean(op.wave?.descendants[sessionID])
+      if (!op.wave?.enabled || (!knownChild && !isWaveChildOwner(op, eventParent))) {
+        return { handled: false, reason: "operation-moved", sessionID }
+      }
+      direct = false
     }
     if (isTerminal(op)) {
       return {
@@ -694,7 +1194,38 @@ export async function recordExecutionEvent(
         terminal: true,
       }
     }
-    const change = await applyEvent(ctx, op, event)
+    if (op.wave?.enabled && event.id && op.wave.processedEventIds.includes(event.id)) {
+      return {
+        handled: false,
+        reason: "duplicate-event",
+        requestID: op.requestID,
+        sessionID,
+        state: op.state,
+        terminal: false,
+      }
+    }
+    let change: { changed: boolean; attentionKey?: string }
+    if (op.wave?.enabled && !isParentSession) {
+      change = await applyWaveDescendantEvent(ctx, op, event, sessionID, parentHint)
+      if (change.changed && !isTerminal(op)) {
+        const terminalChildEvent = event.type === "session.idle" ||
+          event.type === "session.execution.succeeded" ||
+          event.type === "session.execution.failed" ||
+          event.type === "session.execution.interrupted"
+        if (terminalChildEvent && op.wave && op.sessionID != null && op.boundary != null) {
+          let probe: Probe | null = null
+          try {
+            probe = await probeTranscript(ctx, op.sessionID, op.boundary)
+          } catch {
+            probe = null
+          }
+          if (probe) observeWaveParent(op, probe, null, event.created ?? Date.now())
+          else evaluateWaveState(op, probe, Date.now())
+        }
+      }
+    } else {
+      change = await applyEvent(ctx, op, event)
+    }
     if (!change.changed) {
       return {
         handled: false,
@@ -705,6 +1236,7 @@ export async function recordExecutionEvent(
         terminal: isTerminal(op),
       }
     }
+    noteProcessedWaveEvent(op.wave, event.id)
     await saveOperation(ctx, op)
     return {
       handled: true,
@@ -758,6 +1290,76 @@ function operationAttentionKeys(op: OperationRecord): string[] {
   ]
 }
 
+function removeParentRequestMatching(op: OperationRecord, request: PermissionRequestInfo): boolean {
+  if (!op.attention) return false
+  const requests = op.attention.requests.filter((entry) => !sameRequest(entry, request))
+  if (requests.length === op.attention.requests.length) return false
+  op.attention = normalizeAttention(requests, op.attention.forms)
+  return true
+}
+
+function removeParentFormMatching(op: OperationRecord, form: FormInfo): boolean {
+  if (!op.attention) return false
+  const forms = op.attention.forms.filter((entry) => !sameForm(entry, form))
+  if (forms.length === op.attention.forms.length) return false
+  op.attention = normalizeAttention(op.attention.requests, forms)
+  return true
+}
+
+async function reconcileWaveChildQueueAttention(
+  ctx: Ctx,
+  op: OperationRecord,
+  probeTimeoutMs: number,
+): Promise<boolean> {
+  const wave = op.wave
+  if (!wave?.enabled) return false
+  const directory = op.identity.directory ?? op.notifyDirectory ?? undefined
+  let changed = false
+  for (const child of Object.values(wave.descendants)) {
+    if (child.settled) continue
+    let observed
+    try {
+      observed = await probeNeedsInput(ctx, child.sessionID, directory, probeTimeoutMs)
+    } catch {
+      continue
+    }
+    const previous = child.attention ?? { kind: "question" as const, requests: [], forms: [] }
+    const requests = observed.permission === null
+      ? previous.requests
+      : mergeRequestQueues(previous.requests, observed.permission)
+    const forms = observed.forms === null
+      ? previous.forms
+      : mergeFormQueues(previous.forms, observed.forms)
+    const next = normalizeAttention([...requests], [...forms])
+    if (JSON.stringify(next) === JSON.stringify(child.attention ?? null)) continue
+    const prior = child.attention
+    if (next) {
+      for (const request of next.requests) {
+        if (!prior?.requests.some((entry) => sameRequest(entry, request))) addRequest(op, request)
+      }
+      for (const form of next.forms) {
+        if (!prior?.forms.some((entry) => sameForm(entry, form))) addForm(op, form)
+      }
+    }
+    if (prior) {
+      for (const request of prior.requests) {
+        if (!next?.requests.some((entry) => sameRequest(entry, request))) {
+          removeParentRequestMatching(op, request)
+        }
+      }
+      for (const form of prior.forms) {
+        if (!next?.forms.some((entry) => sameForm(entry, form))) {
+          removeParentFormMatching(op, form)
+        }
+      }
+    }
+    child.attention = next
+    child.updatedAt = Date.now()
+    changed = true
+  }
+  return changed
+}
+
 /**
  * Reconcile durable push work after each subscription. This scans terminal
  * records as well as live runs so an operation finalized by status/wait tools,
@@ -802,6 +1404,15 @@ export async function reconcileDeliveryState(
             if (mergeQueueAttention(op, observed)) await saveOperation(ctx, op)
           } catch {
             // Attention probing is best-effort; keep the last persisted state.
+          }
+          if (op.wave?.enabled) {
+            try {
+              if (await reconcileWaveChildQueueAttention(ctx, op, probeTimeoutMs)) {
+                await saveOperation(ctx, op)
+              }
+            } catch {
+              // Attention probing is best-effort; keep the last persisted state.
+            }
           }
         }
         let transient = false

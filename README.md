@@ -50,3 +50,7 @@ Dispatch with `requestID`, `notify: true`, and `wait: false`. If a pending run r
 Gangway pushes new input requests and the terminal result. Answer input requests in OpenCode. If a worker's result goes to its parent, the parent resumes the same worker with a native subagent follow-up.
 
 If a push is missing, inspect with `opencode_delivery` and read the result with `opencode_result`. Use `action: "deliver"` for a result with no prior attempt or `action: "retry"` after a preflight failure.
+
+### Bounded DeepSeek waves
+
+For multi-turn orchestration with native subagents, launch with a stable `requestID`, `wait: false`, and `orchestration: true` (optionally `notify: true`). Gangway keeps the operation active until outstanding native descendants settle and the final response contains an explicit `GANGWAY_WAVE_VERDICT` result. See [docs/wave-launch.md](docs/wave-launch.md) for the reusable `.opencode/agents/gangway-wave-orchestrator.md` role, policy-compatible route selection, and the launch contract.

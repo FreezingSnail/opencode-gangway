@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
 import { detectNeedsInput, type NeedsInput } from "./attention"
+import { serviceFetch } from "./service"
 import {
   cachedCodexTarget,
   codexReadinessFor,
@@ -8,6 +9,25 @@ import {
   verifyCodexTarget,
 } from "./codex-readiness"
 import type { DeliveryTransport } from "./codex-delivery"
+import {
+  normalizeAgentList,
+  selectWaveRoute,
+  waveBlockedReply,
+  type WaveRouteDecision,
+} from "./wave-launch"
+import {
+  computeLatestDescendantSettledAt,
+  initialWaveState,
+  parseWaveVerdict,
+  pendingWaveDescendants,
+  summarizeWave,
+  waveDescendantRecord,
+  waveInputRequiredAttention,
+  WAVE_INPUT_FORM_ID,
+  type WaveLaunchState,
+  type WaveState,
+  type WaveVerdict,
+} from "./wave"
 
 export const TAG = "[gangway]"
 export const DEFAULT_MODEL = { providerID: "opencode-go", id: "deepseek-v4.1-flash" }
@@ -63,6 +83,20 @@ export interface Ctx {
     prompt(input: { sessionID: string; text: string; id?: string }): Promise<unknown>
     interrupt(input: { sessionID: string; continue: boolean }): Promise<unknown>
     wait(input: { sessionID: string }): Promise<unknown>
+    // Optional discovery API used during wave reconciliation when the host
+    // exposes session listing (root sessions with parentID filters).
+    list?(input: {
+      parentID?: string | null
+      directory?: string
+      limit?: number
+      order?: "asc" | "desc"
+    }): Promise<unknown>
+  }
+  // Optional agent inventory used to verify wave delegation policies without
+  // changing project configuration.
+  agent?: {
+    list(input?: Record<string, unknown>): Promise<unknown>
+    get?(input: unknown): Promise<unknown>
   }
   storage: {
     set(key: string, value: unknown): Promise<void>
@@ -131,6 +165,10 @@ function short(text: string, length = 60): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null
 }
 
 // Deterministic, dependency-free string hash. Used only to key operation records
@@ -357,6 +395,9 @@ export interface OperationRecord {
   // Durable per-outcome notification state (gangway-34r.2). Optional so records
   // written by an older build remain readable.
   codexDelivery?: CodexDeliveryState | null
+  // Opt-in multi-turn wave orchestration state (gangway-o2q). Absent/null keeps
+  // ordinary one-turn request behavior unchanged.
+  wave?: WaveState | null
 }
 
 const CODEX_THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -475,6 +516,7 @@ function newOperation(
     notify: false,
     notifyDirectory: null,
     codexDelivery: null,
+    wave: null,
   }
 }
 
@@ -510,10 +552,26 @@ export function toCompletion(message: any, outcome: string | null, tail: any): C
   }
 }
 
+export interface ProbeAssistant {
+  messageID: string | null
+  text: string
+  completedAt: number | null
+  completion: Completion
+}
+
+export interface ProbeIdle {
+  outcome: string | null
+  at: number | null
+}
+
 export interface Probe {
   status: "completed" | "failed" | "running"
   completion?: Completion
   freshCount: number
+  /** Latest fresh assistant message, even before a trailing idle arrives. */
+  assistant?: ProbeAssistant | null
+  /** Trailing transcript idle observation, if any. */
+  idle?: ProbeIdle | null
 }
 
 // Turn binding: only messages appended after the recorded boundary count, and a
@@ -532,16 +590,554 @@ export async function probeTranscript(
   const tail = messages.at(-1)
   const assistants = fresh.filter((message) => message?.type === "assistant")
   const last = assistants.at(-1)
-  if (last && tail?.type === "idle") {
-    const outcome: string | null = tail.outcome ?? null
+  const idle = tail?.type === "idle"
+    ? {
+        outcome: typeof tail.outcome === "string" ? tail.outcome : null,
+        at: finiteNumber(tail.time?.completed) ?? finiteNumber(tail.time?.created) ?? null,
+      }
+    : null
+  const assistant: ProbeAssistant | null = last
+    ? {
+        messageID: typeof last.id === "string" ? last.id : null,
+        text: toCompletion(last, idle?.outcome ?? null, tail).text,
+        completedAt: finiteNumber(last.time?.completed) ?? finiteNumber(last.time?.created) ?? null,
+        completion: toCompletion(last, idle?.outcome ?? null, tail),
+      }
+    : null
+  if (last && idle) {
     return {
-      status: outcome === "failed" || outcome === "interrupted" ? "failed" : "completed",
-      completion: toCompletion(last, outcome, tail),
+      status: idle.outcome === "failed" || idle.outcome === "interrupted" ? "failed" : "completed",
+      completion: assistant!.completion,
       freshCount,
+      assistant,
+      idle,
     }
   }
-  return { status: "running", freshCount }
+  return { status: "running", freshCount, assistant, idle: null }
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in wave reconciliation helpers (gangway-o2q)
+// ---------------------------------------------------------------------------
+
+function waveSessionInfo(raw: unknown): Record<string, any> | null {
+  if (!raw || typeof raw !== "object") return null
+  const object = raw as Record<string, any>
+  return object.info && typeof object.info === "object" ? object.info as Record<string, any> : object
+}
+
+function terminalOutcomeOf(value: unknown): "succeeded" | "failed" | "interrupted" | null {
+  if (value === "succeeded" || value === "failed" || value === "interrupted") return value
+  return null
+}
+
+function waveDirectory(op: OperationRecord, ctx: Ctx): string | undefined {
+  if (typeof op.identity.directory === "string" && op.identity.directory) return op.identity.directory
+  if (typeof op.notifyDirectory === "string" && op.notifyDirectory) return op.notifyDirectory
+  if (typeof ctx.location?.directory === "string" && ctx.location.directory) return ctx.location.directory
+  return undefined
+}
+
+async function safeWaveSessionInfo(
+  ctx: Ctx,
+  sessionID: string,
+  timeoutMs: number,
+): Promise<Record<string, any> | null> {
+  try {
+    const raw = await withTimeout(Promise.resolve(ctx.session.get({ sessionID })), timeoutMs)
+    return waveSessionInfo(raw)
+  } catch {
+    return null
+  }
+}
+
+async function safeWaveTranscript(
+  ctx: Ctx,
+  sessionID: string,
+  timeoutMs: number,
+): Promise<any[] | null> {
+  try {
+    return await withTimeout(transcript(ctx, sessionID), timeoutMs)
+  } catch {
+    return null
+  }
+}
+
+function sessionDescriptorList(raw: unknown): any[] {
+  if (Array.isArray(raw)) return raw
+  if (!raw || typeof raw !== "object") return []
+  const object = raw as Record<string, any>
+  if (Array.isArray(object.data)) return object.data
+  if (Array.isArray(object.sessions)) return object.sessions
+  if (Array.isArray(object.items)) return object.items
+  return []
+}
+
+async function listWaveChildren(
+  ctx: Ctx,
+  parentID: string,
+  directory: string | undefined,
+  timeoutMs: number,
+): Promise<any[]> {
+  const base = ctx.session as unknown as { list?: (input: Record<string, unknown>) => Promise<unknown> }
+  if (typeof base.list === "function") {
+    try {
+      const raw = await withTimeout(Promise.resolve(base.list({
+        parentID,
+        limit: 100,
+        order: "desc",
+        ...(directory ? { directory } : {}),
+      })), timeoutMs)
+      return sessionDescriptorList(raw)
+    } catch {
+      return []
+    }
+  }
+  // The published plugin SessionDomain does not always expose list(). The
+  // authenticated local service does; use it read-only when available.
+  if (!directory) return []
+  try {
+    const query = new URLSearchParams({
+      directory,
+      parentID,
+      limit: "100",
+      order: "desc",
+    })
+    const response = await serviceFetch(`/api/session?${query.toString()}`, { timeoutMs })
+    if (!response.ok) return []
+    return sessionDescriptorList(await response.json())
+  } catch {
+    return []
+  }
+}
+
+function ensureWaveDescendant(
+  op: OperationRecord,
+  sessionID: string,
+  parentID: string | null,
+  depth: number,
+  now: number,
+): { record: ReturnType<typeof waveDescendantRecord>; created: boolean } {
+  const wave = op.wave!
+  const existing = wave.descendants[sessionID]
+  if (existing) {
+    if (parentID && !existing.parentID) existing.parentID = parentID
+    if (depth > 0 && (existing.depth === 0 || depth < existing.depth)) existing.depth = depth
+    return { record: existing, created: false }
+  }
+  const record = waveDescendantRecord({ sessionID, parentID, depth: depth || 1, now })
+  wave.descendants[sessionID] = record
+  return { record, created: true }
+}
+
+async function probeWaveDescendant(
+  ctx: Ctx,
+  op: OperationRecord,
+  child: ReturnType<typeof waveDescendantRecord>,
+  timeoutMs: number,
+  now: number,
+): Promise<void> {
+  const [info, messages] = await Promise.all([
+    safeWaveSessionInfo(ctx, child.sessionID, timeoutMs),
+    safeWaveTranscript(ctx, child.sessionID, timeoutMs),
+  ])
+  if (info && typeof info.parentID === "string" && info.parentID && !child.parentID) {
+    child.parentID = info.parentID
+  }
+  const tail = messages && messages.length > 0 ? messages[messages.length - 1] : null
+  let settledOutcome: "succeeded" | "failed" | "interrupted" | null = null
+  let settledAt: number | null = null
+  if (tail?.type === "idle") {
+    const declared = terminalOutcomeOf(tail.outcome) ?? terminalOutcomeOf(info?.outcome) ?? "succeeded"
+    settledOutcome = declared
+    const messageTime = finiteNumber(tail.time?.completed) ?? finiteNumber(tail.time?.created)
+    const infoTime = finiteNumber(info?.time?.idle) ?? finiteNumber(info?.time?.updated)
+    const observed = messageTime ?? infoTime
+    settledAt = observed != null && observed >= (op.submittedAt ?? 0) ? observed : now
+    child.idleAt = Math.max(child.idleAt ?? -Infinity, settledAt)
+  } else if (messages == null && info) {
+    const declared = terminalOutcomeOf(info.outcome)
+    const infoTime = finiteNumber(info.time?.idle) ?? finiteNumber(info.time?.updated)
+    if (declared && infoTime != null) {
+      settledOutcome = declared
+      settledAt = infoTime >= (op.submittedAt ?? 0) ? infoTime : now
+    }
+  }
+
+  if (settledOutcome != null && settledAt != null) {
+    if (!child.settled) {
+      child.settled = true
+      child.state = settledOutcome
+      child.outcome = settledOutcome
+      child.settledAt = settledAt
+      child.error = settledOutcome === "failed" ? child.error ?? "descendant failed" : null
+      child.attention = null
+      child.updatedAt = now
+    } else {
+      if (child.settledAt == null) child.settledAt = settledAt
+      if (child.idleAt != null && child.idleAt > (child.settledAt ?? -Infinity)) {
+        // A later idle after a terminal event is still evidence of settlement.
+        child.settledAt = Math.max(child.settledAt ?? -Infinity, child.idleAt)
+      }
+      if (!child.outcome) child.outcome = settledOutcome
+    }
+  } else if (messages && messages.length > 0) {
+    const tailTime = finiteNumber(tail?.time?.completed) ?? finiteNumber(tail?.time?.created)
+    const resumed = child.settled && tailTime != null && child.settledAt != null && tailTime > child.settledAt
+    if (resumed) {
+      child.settled = false
+      child.settledAt = null
+      child.state = "running"
+      child.outcome = null
+      child.error = null
+      child.startedAt = tailTime
+      child.updatedAt = now
+    } else if (!child.settled && child.state !== "running") {
+      child.state = "running"
+      child.startedAt ??= child.lastEventCreated ?? now
+      child.updatedAt = now
+    }
+  } else if (!messages && !info && !child.settled) {
+    // Do not mark a required child settled when it cannot be observed, and
+    // preserve an explicit missing/unresolved blocker once observed.
+    if (child.state !== "pending" && child.state !== "missing") {
+      child.state = "pending"
+      child.updatedAt = now
+    }
+  }
+}
+
+async function reconcileWaveDescendants(ctx: Ctx, op: OperationRecord, timeoutMs: number, now: number): Promise<void> {
+  const wave = op.wave
+  if (!wave || !op.sessionID) return
+  const directory = waveDirectory(op, ctx)
+  const queue: Array<{ id: string; depth: number }> = [{ id: op.sessionID, depth: 0 }]
+  const seen = new Set<string>([op.sessionID])
+  let visited = 0
+  while (queue.length > 0 && visited < 200) {
+    const current = queue.shift()!
+    visited += 1
+    const children = await listWaveChildren(ctx, current.id, directory, timeoutMs)
+    for (const item of children) {
+      const id = typeof item?.id === "string" ? item.id : typeof item?.sessionID === "string" ? item.sessionID : null
+      if (!id || id === op.sessionID) continue
+      const itemParent = typeof item?.parentID === "string" ? item.parentID : current.id
+      if (itemParent !== current.id) continue
+      ensureWaveDescendant(op, id, current.id, current.depth + 1, now)
+      if (!seen.has(id)) {
+        seen.add(id)
+        queue.push({ id, depth: current.depth + 1 })
+      }
+    }
+  }
+
+  for (const requiredID of wave.requiredDescendants) {
+    if (requiredID === op.sessionID || wave.descendants[requiredID]) continue
+    const { record } = ensureWaveDescendant(op, requiredID, op.sessionID, 1, now)
+    record.state = "missing"
+    record.error = "required descendant has not been observed yet"
+  }
+  for (const child of Object.values(wave.descendants)) {
+    await probeWaveDescendant(ctx, op, child, timeoutMs, now)
+    if (child.settled) {
+      child.updatedAt = Math.max(child.updatedAt, now)
+    }
+  }
+  computeLatestDescendantSettledAt(wave)
+}
+
+function replaceWaveSyntheticAttention(op: OperationRecord, verdict: WaveVerdict): void {
+  const synthetic = waveInputRequiredAttention(verdict)
+  if (!op.attention) {
+    op.attention = synthetic
+    return
+  }
+  const forms = op.attention.forms.filter((form) => form.id !== WAVE_INPUT_FORM_ID)
+  forms.push(...synthetic.forms)
+  op.attention = {
+    kind: op.attention.requests.some((request) => request.action !== "question") ? "permission" : "question",
+    requests: op.attention.requests,
+    forms,
+  }
+}
+
+function clearWaveSyntheticAttention(op: OperationRecord): void {
+  if (!op.attention) return
+  const forms = op.attention.forms.filter((form) => form.id !== WAVE_INPUT_FORM_ID)
+  if (forms.length === op.attention.forms.length) return
+  const requests = op.attention.requests
+  op.attention = requests.length === 0 && forms.length === 0
+    ? null
+    : {
+        kind: requests.some((request) => request.action !== "question") ? "permission" : "question",
+        requests,
+        forms,
+      }
+}
+
+function waveCompletionModel(op: OperationRecord): unknown {
+  const recorded = op.identity.model
+  if (!recorded) return null
+  const slash = recorded.indexOf("/")
+  if (slash <= 0 || slash === recorded.length - 1) return null
+  return { providerID: recorded.slice(0, slash), id: recorded.slice(slash + 1) }
+}
+
+function waveCompletion(
+  op: OperationRecord,
+  probe: Probe | null,
+  outcome: string,
+  error: string | null,
+): Completion {
+  const base = probe?.assistant?.completion
+  const text = base?.text ?? op.streamText ?? ""
+  const boundedText = text.length > DEFAULT_MAX_CHARS ? text.slice(0, DEFAULT_MAX_CHARS) : text
+  if (base) {
+    return {
+      ...base,
+      text: boundedText,
+      outcome,
+      error: outcome === "succeeded" ? null : error,
+    }
+  }
+  const wave = op.wave!
+  const eventID = wave.parentIdleEventId ?? wave.parentOutcomeEventId ?? "wave"
+  return {
+    text: boundedText,
+    model: waveCompletionModel(op),
+    cost: op.streamCost ?? null,
+    tokens: op.streamTokens ?? null,
+    finish: op.streamFinish ?? null,
+    error: outcome === "succeeded" ? null : error,
+    outcome,
+    messageID: op.streamMessageID ?? null,
+    outputId: `${eventID}@${wave.parentSettledAt ?? "?"}@${outcome}`,
+    completedAt: wave.parentSettledAt ?? null,
+  }
+}
+
+function finishWave(
+  op: OperationRecord,
+  probe: Probe | null,
+  outcome: "succeeded" | "failed" | "blocked" | "input-required",
+  error: string | null,
+  phase: WaveState["phase"],
+): void {
+  const wave = op.wave!
+  const completionOutcome = outcome === "succeeded" ? "succeeded" : outcome
+  op.state = outcome === "succeeded" ? "completed" : "failed"
+  op.completion = waveCompletion(op, probe, completionOutcome, error)
+  op.error = outcome === "succeeded" ? null : error
+  op.attention = null
+  op.delivery = "recorded"
+  op.terminalEventId = wave.parentIdleEventId ?? wave.parentOutcomeEventId ?? null
+  op.terminalSource = op.terminalEventId ? "event" : "transcript"
+  wave.phase = phase
+  wave.blockedReason = outcome === "succeeded" ? null : error
+  wave.finalizedAt = Date.now()
+  wave.updatedAt = wave.finalizedAt
+}
+
+function evaluateWaveState(op: OperationRecord, probe: Probe | null, now: number): void {
+  const wave = op.wave
+  if (!wave || isTerminal(op)) return
+  const pending = pendingWaveDescendants(wave)
+  const allSettled = pending.length === 0
+  const latestDescendant = computeLatestDescendantSettledAt(wave)
+  const parentSettled = !wave.parentActive && wave.parentSettledAt != null
+  const parentAfterDescendants = latestDescendant == null ||
+    (wave.parentSettledAt != null && wave.parentSettledAt >= latestDescendant)
+  const verdict = wave.verdict
+
+  if (!allSettled) {
+    wave.phase = "settling"
+  } else if (!parentSettled) {
+    wave.phase = wave.parentActive ? "running" : "settling"
+  } else if (!parentAfterDescendants) {
+    wave.phase = "settling"
+  } else {
+    wave.phase = "awaiting-verdict"
+  }
+
+  if (verdict?.status === "input-required") {
+    if (parentSettled) {
+      wave.phase = "input-required"
+      wave.blockedReason = verdict.summary ?? verdict.error ?? "Wave requires input before it can finish."
+      replaceWaveSyntheticAttention(op, verdict)
+      wave.updatedAt = now
+    }
+    return
+  }
+  clearWaveSyntheticAttention(op)
+
+  if (verdict?.status === "failed" || verdict?.status === "blocked") {
+    if (parentSettled) {
+      const detail = verdict.error ?? verdict.summary ?? `orchestrator reported ${verdict.status}`
+      finishWave(op, probe, verdict.status, `wave ${verdict.status}: ${detail}`, verdict.status)
+      return
+    }
+  } else if (wave.verdictState === "valid" && verdict?.status === "succeeded") {
+    if (allSettled && parentSettled && parentAfterDescendants) {
+      finishWave(op, probe, "succeeded", null, "succeeded")
+      return
+    }
+    wave.blockedReason = !allSettled
+      ? `waiting for descendants: ${pending.join(", ")}`
+      : parentAfterDescendants
+        ? null
+        : "final verdict preceded descendant settlement; waiting for the parent to settle again"
+  } else if (wave.verdictState === "invalid") {
+    wave.blockedReason = `invalid wave verdict: ${wave.verdictError ?? "malformed verdict"}`
+    if (allSettled && parentSettled && parentAfterDescendants) {
+      finishWave(op, probe, "failed", `invalid wave verdict: ${wave.verdictError ?? "malformed verdict"}`, "failed")
+      return
+    }
+  } else {
+    wave.verdictError = parentSettled && allSettled && parentAfterDescendants
+      ? "missing explicit final verdict"
+      : null
+    wave.blockedReason = !allSettled
+      ? `waiting for descendants: ${pending.join(", ")}`
+      : parentSettled && allSettled && parentAfterDescendants
+        ? "missing explicit final verdict"
+        : null
+  }
+  wave.updatedAt = now
+}
+
+/**
+ * Apply a transcript/info observation to the durable wave state. Exported so
+ * live event handling and restart reconciliation share exactly the same rules.
+ */
+export function observeWaveParent(
+  op: OperationRecord,
+  probe: Probe | null,
+  infoRaw: unknown,
+  now = Date.now(),
+  options: { reconciled?: boolean } = {},
+): void {
+  const wave = op.wave
+  if (!wave?.enabled) return
+  const info = waveSessionInfo(infoRaw)
+  const previousAssistantID = wave.seenAssistantID
+  let assistantChanged = false
+  if (probe?.assistant) {
+    const assistant = probe.assistant
+    assistantChanged = !previousAssistantID ||
+      (assistant.messageID != null && assistant.messageID !== previousAssistantID)
+    const parsed = parseWaveVerdict(assistant.text)
+    wave.verdictState = parsed.state
+    wave.verdict = parsed.state === "valid" && parsed.verdict
+      ? {
+          ...parsed.verdict,
+          messageID: assistant.messageID,
+          completedAt: assistant.completedAt,
+        }
+      : null
+    wave.verdictError = parsed.state === "invalid" ? parsed.error : null
+    if (assistant.messageID) wave.seenAssistantID = assistant.messageID
+  }
+  if (probe?.idle) {
+    const submitted = op.submittedAt ?? 0
+    const transcriptTime = probe.idle.at != null && probe.idle.at >= submitted ? probe.idle.at : null
+    const currentSettled = wave.parentSettledAt
+    const shouldAdvance = transcriptTime != null
+      ? transcriptTime > (currentSettled ?? -Infinity) ||
+        (transcriptTime === currentSettled && (wave.parentActive || assistantChanged))
+      : currentSettled == null || wave.parentActive || assistantChanged
+    if (shouldAdvance) {
+      const settledAt = transcriptTime ?? Math.max(now, currentSettled ?? 0)
+      wave.parentSettledAt = Math.max(currentSettled ?? -Infinity, settledAt)
+      wave.parentIdleAt = Math.max(wave.parentIdleAt ?? -Infinity, settledAt)
+      wave.parentActive = false
+      if (probe.idle.outcome) wave.parentOutcome = probe.idle.outcome
+    }
+  } else if (options.reconciled && probe && probe.freshCount > 0 && probe.assistant && assistantChanged) {
+    // A new assistant message is streaming after a missed/reconciled event;
+    // wait for the idle/outcome before treating the parent as settled.
+    wave.parentActive = true
+  }
+  if (info) {
+    const outcome = terminalOutcomeOf(info.outcome)
+    const infoIdle = finiteNumber(info.time?.idle)
+    const submitted = op.submittedAt ?? 0
+    if (outcome && infoIdle != null && infoIdle >= submitted && infoIdle > (wave.parentSettledAt ?? -Infinity)) {
+      wave.parentSettledAt = infoIdle
+      wave.parentIdleAt = Math.max(wave.parentIdleAt ?? -Infinity, infoIdle)
+      wave.parentOutcome = outcome
+      wave.parentActive = false
+    }
+  }
+  evaluateWaveState(op, probe, now)
+}
+
+export function noteWaveParentActivity(op: OperationRecord, created: number): void {
+  const wave = op.wave
+  if (!wave?.enabled || isTerminal(op)) return
+  clearWaveSyntheticAttention(op)
+  wave.parentActive = true
+  wave.phase = "running"
+  wave.blockedReason = null
+  wave.updatedAt = created
+}
+
+export function recordWaveParentStarted(op: OperationRecord, created: number, eventId: string | null): void {
+  const wave = op.wave
+  if (!wave?.enabled) return
+  clearWaveSyntheticAttention(op)
+  wave.parentActive = true
+  wave.updatedAt = created
+  markProcessed(wave, eventId)
+}
+
+function markProcessed(wave: WaveState, eventId: string | null): void {
+  if (!eventId) return
+  if (wave.processedEventIds.includes(eventId)) return
+  wave.processedEventIds.push(eventId)
+  if (wave.processedEventIds.length > 256) {
+    wave.processedEventIds.splice(0, wave.processedEventIds.length - 256)
+  }
+}
+
+export function recordWaveParentOutcome(
+  op: OperationRecord,
+  outcome: string,
+  created: number,
+  eventId: string | null,
+  error: string | null,
+): void {
+  const wave = op.wave
+  if (!wave?.enabled) return
+  clearWaveSyntheticAttention(op)
+  if (wave.parentSettledAt == null || created >= wave.parentSettledAt) {
+    wave.parentSettledAt = Math.max(wave.parentSettledAt ?? -Infinity, created)
+    wave.parentOutcome = outcome
+    wave.parentOutcomeEventId = eventId ?? wave.parentOutcomeEventId
+    wave.parentOutcomes.push({ outcome, eventId, created })
+    if (wave.parentOutcomes.length > 20) wave.parentOutcomes.shift()
+  }
+  wave.parentActive = false
+  wave.updatedAt = created
+  if (outcome !== "succeeded" && error) wave.blockedReason = error
+  markProcessed(wave, eventId)
+}
+
+export function recordWaveParentIdle(op: OperationRecord, created: number, eventId: string | null, outcome?: string | null): void {
+  const wave = op.wave
+  if (!wave?.enabled) return
+  clearWaveSyntheticAttention(op)
+  if (wave.parentSettledAt == null || created >= wave.parentSettledAt) {
+    wave.parentSettledAt = Math.max(wave.parentSettledAt ?? -Infinity, created)
+    wave.parentIdleAt = Math.max(wave.parentIdleAt ?? -Infinity, created)
+    wave.parentIdleEventId = eventId ?? wave.parentIdleEventId
+    if (outcome) wave.parentOutcome = outcome
+  }
+  wave.parentActive = false
+  wave.updatedAt = created
+  markProcessed(wave, eventId)
+}
+
+export { evaluateWaveState, probeWaveDescendant, reconcileWaveDescendants }
 
 // Reconcile a durable operation against upstream state. Never resends or
 // recreates: it only observes and advances the recorded state.
@@ -552,6 +1148,29 @@ export async function reconcileOperation(
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
 ): Promise<OperationRecord> {
   if (isTerminal(op) || op.sessionID == null || op.boundary == null) return op
+  const now = Date.now()
+  if (op.wave?.enabled) {
+    let probe: Probe | null = null
+    let probeFailed = false
+    try {
+      probe = await probeTranscript(ctx, op.sessionID, op.boundary, timeoutMs)
+    } catch (error) {
+      probeFailed = true
+      onTransientError?.(error)
+    }
+    let info: Record<string, any> | null = null
+    try {
+      const raw = await withTimeout(Promise.resolve(ctx.session.get({ sessionID: op.sessionID })), timeoutMs)
+      info = waveSessionInfo(raw)
+    } catch {
+      info = null
+    }
+    await reconcileWaveDescendants(ctx, op, timeoutMs, now)
+    if (!probeFailed) observeWaveParent(op, probe, info, now, { reconciled: true })
+    else evaluateWaveState(op, probe, now)
+    await saveOperation(ctx, op)
+    return op
+  }
   let probe: Probe
   try {
     probe = await probeTranscript(ctx, op.sessionID, op.boundary, timeoutMs)
@@ -687,6 +1306,7 @@ function operationSummary(
     outputId: op.completion?.outputId ?? null,
     error: op.error,
     ...notificationFields(op, codexDelivery),
+    ...(op.wave?.enabled ? { orchestration: true, wave: summarizeWave(op.wave) } : {}),
     ...(op.warnings?.length ? { warnings: op.warnings } : {}),
     ...extra,
   }
@@ -829,6 +1449,73 @@ interface DispatchResult {
   reason?: string
 }
 
+async function resolveWaveRouteForLaunch(
+  ctx: Ctx,
+  input: {
+    requestedAgent?: string | null
+    requiredSpecialists?: readonly string[]
+    preferredAgent?: string | null
+  },
+): Promise<WaveRouteDecision> {
+  if (!ctx.agent || typeof ctx.agent.list !== "function") {
+    return selectWaveRoute({
+      agents: null,
+      requestedAgent: input.requestedAgent,
+      requiredSpecialists: input.requiredSpecialists,
+      preferredAgent: input.preferredAgent,
+    })
+  }
+  try {
+    const raw = await ctx.agent.list()
+    const agents = normalizeAgentList(raw)
+    return selectWaveRoute({
+      agents,
+      requestedAgent: input.requestedAgent,
+      requiredSpecialists: input.requiredSpecialists,
+      preferredAgent: input.preferredAgent,
+    })
+  } catch (error) {
+    const decision = selectWaveRoute({
+      agents: null,
+      requestedAgent: input.requestedAgent,
+      requiredSpecialists: input.requiredSpecialists,
+      preferredAgent: input.preferredAgent,
+    })
+    const detail = error instanceof Error ? error.message : String(error)
+    return {
+      ...decision,
+      warning: `${decision.warning ?? "Agent list is unavailable."} (${detail})`,
+    }
+  }
+}
+
+interface WaveOptIn {
+  requiredDescendants?: string[]
+  specialists?: string[]
+  launch?: WaveLaunchState | null
+}
+
+function applyWaveOptIn(op: OperationRecord, config: WaveOptIn | undefined): void {
+  if (!config) return
+  if (!op.wave?.enabled) {
+    op.wave = initialWaveState({
+      requiredDescendants: config.requiredDescendants,
+      specialists: config.specialists,
+      launch: config.launch ?? null,
+    })
+    return
+  }
+  const wave = op.wave
+  for (const id of config.requiredDescendants ?? []) {
+    if (typeof id === "string" && id && !wave.requiredDescendants.includes(id)) wave.requiredDescendants.push(id)
+  }
+  for (const id of config.specialists ?? []) {
+    if (typeof id === "string" && id && !wave.specialists.includes(id)) wave.specialists.push(id)
+  }
+  if (!wave.launch && config.launch) wave.launch = config.launch
+  wave.updatedAt = Date.now()
+}
+
 async function prepareStart(
   ctx: Ctx,
   requestID: string,
@@ -841,6 +1528,7 @@ async function prepareStart(
     model?: { providerID: string; id: string }
     codexThreadId?: string | null
     notify?: boolean
+    orchestration?: WaveOptIn
   },
   permissions: Array<{ action: string; resource: string; effect: string }> | undefined,
   titlePrefix: string,
@@ -866,6 +1554,7 @@ async function prepareStart(
       op.codexThreadId = args.codexThreadId ?? null
       op.notify = args.notify === true
       op.notifyDirectory = directory
+      applyWaveOptIn(op, args.orchestration)
       await saveOperation(ctx, op)
     } else {
       // Bind the owning Codex thread to the first dispatch that supplied it.
@@ -881,12 +1570,21 @@ async function prepareStart(
     }
 
     if (existing) {
+      if (args.orchestration && !isTerminal(op)) {
+        applyWaveOptIn(op, args.orchestration)
+        await saveOperationSafe(ctx, op)
+      }
       op = await reconcileOperation(ctx, op)
       if (isTerminal(op)) {
         if (args.notify === true && op.notify !== true) {
           throw new Error(
             `requestID "${requestID}" already finished without notify; the recorded result is inspectable with opencode_result. ` +
               "Use a new dispatch with notify=true to receive a push.",
+          )
+        }
+        if (args.orchestration && !op.wave?.enabled) {
+          throw new Error(
+            `requestID "${requestID}" already finished without orchestration; start a new wave requestID to enable wave tracking.`,
           )
         }
         return { op }
@@ -956,7 +1654,7 @@ async function prepareStart(
 async function preparePrompt(
   ctx: Ctx,
   requestID: string,
-  args: { sessionID: string; text: string; codexThreadId?: string | null; notify?: boolean },
+  args: { sessionID: string; text: string; codexThreadId?: string | null; notify?: boolean; orchestration?: WaveOptIn },
 ): Promise<DispatchResult> {
   const identity: Identity = {
     kind: "prompt",
@@ -976,6 +1674,7 @@ async function preparePrompt(
       op.codexThreadId = args.codexThreadId ?? null
       op.notify = args.notify === true
       op.notifyDirectory = ctx.location?.directory ?? null
+      applyWaveOptIn(op, args.orchestration)
       await saveOperation(ctx, op)
     } else {
       if (args.codexThreadId && !op.codexThreadId) {
@@ -988,12 +1687,21 @@ async function preparePrompt(
       }
     }
     if (existing) {
+      if (args.orchestration && !isTerminal(op)) {
+        applyWaveOptIn(op, args.orchestration)
+        await saveOperationSafe(ctx, op)
+      }
       op = await reconcileOperation(ctx, op)
       if (isTerminal(op)) {
         if (args.notify === true && op.notify !== true) {
           throw new Error(
             `requestID "${requestID}" already finished without notify; the recorded result is inspectable with opencode_result. ` +
               "Use a new dispatch with notify=true to receive a push.",
+          )
+        }
+        if (args.orchestration && !op.wave?.enabled) {
+          throw new Error(
+            `requestID "${requestID}" already finished without orchestration; start a new wave requestID to enable wave tracking.`,
           )
         }
         return { op }
@@ -1037,6 +1745,7 @@ function statusPayload(
     error: op.error,
     needsInput,
     ...notificationFields(op, codexDelivery),
+    ...(op.wave?.enabled ? { orchestration: true, wave: summarizeWave(op.wave) } : {}),
     ...(op.warnings?.length ? { warnings: op.warnings } : {}),
     session: {
       title: info.title ?? null,
@@ -1078,6 +1787,15 @@ export function registerBridgeTools(
   const notifyInput = z.boolean().optional().describe(
     "Codex only. Pass requestID and wait=false. For a pending run with notify.state=armed, end the turn and await attention or completion without polling. Otherwise, follow the receipt's notify.hint.",
   )
+  const orchestrationInput = z.boolean().optional().describe(
+    "Opt in to multi-turn wave orchestration tracking. Keeps the operation active across intermediate idles until all required native descendants settle and a valid final GANGWAY_WAVE_VERDICT is present.",
+  )
+  const specialistsInput = z.array(z.string()).optional().describe(
+    "With orchestration: specialist agent IDs the wave requires. Validated against the selected agent's subagent permissions.",
+  )
+  const requiredDescendantsInput = z.array(z.string()).optional().describe(
+    "With orchestration: child session IDs that must settle before a success verdict can finish the wave.",
+  )
 
   server.registerTool(
     "opencode_start_session",
@@ -1095,11 +1813,20 @@ export function registerBridgeTools(
         timeoutMs: timeoutInput,
         requestID: dispatchRequestID,
         notify: notifyInput,
+        orchestration: orchestrationInput,
+        wave: z.boolean().optional().describe("Alias for orchestration."),
+        specialists: specialistsInput,
+        requiredDescendants: requiredDescendantsInput,
       },
     },
     async (args, extra) => {
       if (args.notify && !args.requestID) {
         throw new Error("notify requires a stable requestID so the result can be pushed once")
+      }
+      const orchestrationRequested = args.orchestration === true || args.wave === true ||
+        (args.specialists?.length ?? 0) > 0 || (args.requiredDescendants?.length ?? 0) > 0
+      if (orchestrationRequested && !args.requestID) {
+        throw new Error("orchestration requires a stable requestID so wave state can be persisted and reconciled")
       }
       const model = args.sessionID ? null : parseModel(args.model)
       const codexThreadId = codexThreadIdFromMeta(extra?._meta)
@@ -1156,6 +1883,36 @@ export function registerBridgeTools(
       }
 
       requireStorage(ctx)
+      let requestedAgent = args.agent
+      let waveOptIn: WaveOptIn | undefined
+      if (orchestrationRequested) {
+        const route = await resolveWaveRouteForLaunch(ctx, {
+          requestedAgent: args.agent ?? null,
+          requiredSpecialists: args.specialists ?? [],
+          preferredAgent: null,
+        })
+        if (route.status === "blocked") {
+          return reply(waveBlockedReply(
+            args.requestID,
+            route,
+            args.directory ?? ctx.location?.directory ?? null,
+          ))
+        }
+        if (!requestedAgent && route.agentId) requestedAgent = route.agentId
+        const launch: WaveLaunchState = {
+          agentId: route.agentId,
+          selection: route.selection,
+          capability: route.capability,
+          allowedSpecialists: route.allowedSpecialists,
+          requiredSpecialists: route.requiredSpecialists,
+          warning: route.warning,
+        }
+        waveOptIn = {
+          requiredDescendants: args.requiredDescendants,
+          specialists: args.specialists,
+          launch,
+        }
+      }
       const { op, reason } = await prepareStart(
         ctx,
         args.requestID,
@@ -1164,10 +1921,11 @@ export function registerBridgeTools(
           sessionID: args.sessionID,
           title: args.title,
           directory: args.directory,
-          agent: args.agent,
+          agent: requestedAgent,
           model: model ?? undefined,
           codexThreadId,
           notify: args.notify === true,
+          ...(waveOptIn ? { orchestration: waveOptIn } : {}),
         },
         permissions,
         titlePrefix,
@@ -1196,11 +1954,20 @@ export function registerBridgeTools(
         timeoutMs: timeoutInput,
         requestID: dispatchRequestID,
         notify: notifyInput,
+        orchestration: orchestrationInput,
+        wave: z.boolean().optional().describe("Alias for orchestration."),
+        specialists: specialistsInput,
+        requiredDescendants: requiredDescendantsInput,
       },
     },
     async (args, extra) => {
       if (args.notify && !args.requestID) {
         throw new Error("notify requires a stable requestID so the result can be pushed once")
+      }
+      const orchestrationRequested = args.orchestration === true || args.wave === true ||
+        (args.specialists?.length ?? 0) > 0 || (args.requiredDescendants?.length ?? 0) > 0
+      if (orchestrationRequested && !args.requestID) {
+        throw new Error("orchestration requires a stable requestID so wave state can be persisted and reconciled")
       }
       const codexThreadId = codexThreadIdFromMeta(extra?._meta)
       if (!args.requestID) {
@@ -1227,6 +1994,12 @@ export function registerBridgeTools(
         text: args.text,
         codexThreadId,
         notify: args.notify === true,
+        ...(orchestrationRequested ? {
+          orchestration: {
+            requiredDescendants: args.requiredDescendants,
+            specialists: args.specialists,
+          },
+        } : {}),
       })
       await verifyNotificationTarget(op, codexDelivery)
       if (!args.wait) return reply({ ...operationSummary(op, {}, codexDelivery), worstCaseWaitMs: defaultWaitMs })
